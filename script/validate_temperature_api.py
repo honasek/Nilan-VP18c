@@ -62,7 +62,8 @@ async def validate():
                 assert (entity.native_current_temperature, entity.native_target_temperature) == values
                 for units in (METRIC_SYSTEM, US_CUSTOMARY_SYSTEM):
                     hass.config.units = units
-                    attrs = entity.state_attributes
+                    # Check the combined attributes that HA publishes to clients.
+                    attrs = {**(entity.capability_attributes or {}), **entity.state_attributes}
                     converted = values if units is METRIC_SYSTEM else tuple(round(v * 1.8 + 32) for v in values)
                     assert (attrs['current_temperature'], attrs['temperature']) == converted, attrs
                     if native:

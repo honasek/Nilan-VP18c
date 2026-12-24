@@ -28,19 +28,19 @@ class MenuControls:
         self.clock = None
         self.alarm_history = None
 
-    def _poll(self, *, previous=None, accept=None, settle=False):
+    def _poll(self, *, previous=None, accept=None, settle=False, attempts=3):
         """Request display updates, never replay a possibly applied keypress.
 
-        key() responses can contain the OLD LCD registers. Three NONE requests
+        key() responses can contain the OLD LCD registers. NONE requests
         give delayed frames a bounded chance to arrive. A menu endpoint may
         legitimately stay unchanged; an edit must satisfy its exact predicate.
         """
         display = None
-        for _ in range(3):
+        for _ in range(attempts):
             display = self.panel.key(Key.NONE)
             if not settle and (accept(display) if accept else display != previous):
                 return display
-        if accept and not accept(display):
+        if accept:
             raise MenuWriteError(f'Čerstvé čtení nepotvrdilo očekávaný stav: {display!r}')
         return display
 
@@ -216,8 +216,51 @@ class MenuControls:
                     raise MenuWriteError(f'Neočekávaný krok {spec.key}: {previous!r} -> {value!r}')
                 return False
             return (previous is None or value != previous) if expected is None else True
-        self._poll(accept=accept)
+        # A T11/T12 edit can lag behind more than three LCD updates.
+        attempts = 8 if spec.key in ('dhw_aux_temperature', 'dhw_temperature') else 3
+        self._poll(accept=accept, attempts=attempts)
         return self._editing(spec)
+
+    def _move_aux(self, spec, current, target):
+        """Track the blinking T11 field, including '--' below the minimum."""
+        seen = {current}
+        for _ in range(spec.maximum - spec.minimum + 2):
+            # OFF is a separate choice. Observe the first actual numeric
+            # value instead of assigning a temperature to the dashes.
+            up = current == 'OFF' or (target != 'OFF' and target > current)
+            direction = 1 if up else -1
+            self.panel.key(Key.UP if direction > 0 else Key.DOWN)
+            # One physical press may advance two degrees. Require two
+            # consecutive matching observations before choosing another key.
+            candidate = None
+
+            def stable(display):
+                nonlocal candidate
+                value = self._editing(spec, display)
+                if value == current:
+                    candidate = None
+                    return False
+                if value == 'OFF':
+                    valid = not up and (target == 'OFF' or current <= spec.minimum + 1)
+                elif current == 'OFF':
+                    valid = up
+                else:
+                    valid = (value - current) * direction in (1, 2)
+                if not valid:
+                    raise MenuWriteError(f'Neočekávaný krok {spec.key}: {current!r} -> {value!r}')
+                if value == candidate:
+                    return True
+                candidate = value
+                return False
+
+            self._poll(accept=stable, attempts=8)
+            current = candidate
+            if current == target:
+                return
+            if current in seen:
+                break
+            seen.add(current)
+        raise MenuWriteError('Cíl T11 nelze přesně nastavit')
 
     def _cancel(self):
         self.panel.key(Key.ESC)
@@ -240,6 +283,8 @@ class MenuControls:
         current = self._read_edit(spec)
         if current == target:
             return
+        if spec.key == 'dhw_aux_temperature':
+            return self._move_aux(spec, current, target)
         # Numeric direction is observed from values. Enums are searched in both directions.
         if spec.kind == "number" and current != "OFF" and target != "OFF":
             directions = (Key.UP,) if target > current else (Key.DOWN,)
@@ -253,16 +298,12 @@ class MenuControls:
                 self.panel.key(direction)
                 expected = (before + (1 if direction == Key.UP else -1)
                             if spec.kind == 'number' and before != 'OFF' and target != 'OFF' else None)
-                try:current = self._read_edit(spec, expected=expected, previous=before)
-                except MenuWriteError:
-                    self._cancel()
-                    raise
+                current = self._read_edit(spec, expected=expected, previous=before)
                 if current == target:
                     return
                 if current in seen:
                     break
                 seen.add(current)
-        self._cancel()
         raise MenuWriteError("Požadovaná hodnota nebyla dosažitelná; změna nebyla potvrzena")
 
     def set(self, key, value):
@@ -295,10 +336,11 @@ class MenuControls:
             self._reset()
             return confirmed
         except Exception as exc:
+            display = self.panel.display()
             if not commit_attempted and phase in ('enter_edit','edit_value'):
                 try:self._cancel()
                 except Exception:pass  # Recovery journal still owns uncertainty.
-            raise MenuWriteError(f'{key} phase={phase} commit_attempted={commit_attempted}: {exc}; display={self.panel.display()!r}') from exc
+            raise MenuWriteError(f'{key} phase={phase} commit_attempted={commit_attempted}: {exc}; display={display!r}') from exc
 
     def set_language(self,language):
         spec=MenuSetting('panel_language','Panel language',(),
