@@ -134,3 +134,135 @@ def test_unconfirmed_long_delay_cannot_commit_wrong_field(delay):
  p=Panel(delay);c=menu.MenuControls(p)
  with pytest.raises(menu.MenuWriteError):c.set('dhw_temperature',55)
  assert not p.commits
+
+class AuxPanel(Panel):
+    """T11 editor with a distinct OFF choice and delayed display registers."""
+    def __init__(self, value='OFF', steps=None, delay=1):
+        super().__init__(delay)
+        self.value = value
+        self.steps = dict(steps or {})
+        self.moves = []
+
+    def screen(self):
+        if not self.inside:
+            return super().screen()
+        if self.index:
+            return 'COMP/T12 51°C'
+        value = self.buffer if self.edit else self.value
+        text = '--' if value == 'OFF' else f'{value:2d}'
+        if self.edit:
+            text = '{' + text + '}'
+        return f'EL.SUP/T11 {text}°C'
+
+    def key(self, key):
+        if not self.edit or key.name not in ('UP', 'DOWN'):
+            return super().key(key)
+        self.calls.append(key.name)
+        before = self.screen()
+        delta = 1 if key.name == 'UP' else -1
+        step = self.steps.pop(self.buffer, 1)
+        value = (4 if self.buffer == 'OFF' else self.buffer) + delta * step
+        self.moves.append((self.buffer, key.name, value))
+        self.buffer = 'OFF' if value == 4 else value
+        self.queue(before)
+        return self.cached
+
+
+AUX = 'dhw_aux_temperature'
+
+
+@pytest.mark.parametrize('delay', [0, 2, 5])
+@pytest.mark.parametrize('target', [16, 20, 51, 85])
+def test_aux_double_steps_from_off_then_switch_off(delay, target):
+    p = AuxPanel(steps={12: 2, 15: 2}, delay=min(delay, 2))
+    original = p.queue
+
+    def queue(before):
+        original(before)
+        if p.edit and '{' in before:
+            p.frames.extendleft([before] * (delay - p.delay))
+
+    p.queue = queue
+    c = menu.MenuControls(p)
+    assert c.set(AUX, target) == target
+    assert (12, 'UP', 14) in p.moves and (15, 'UP', 17) in p.moves
+    if target == 16:
+        assert p.moves[-1] == (17, 'DOWN', 16)
+    p.moves.clear()
+    p.steps = {15: 2}
+    assert c.set(AUX, 'OFF') == 'OFF'
+    assert all(key == 'DOWN' for _, key, _ in p.moves)
+    assert c.values[AUX] == 'OFF' and p.commits == [target, 'OFF']
+
+
+@pytest.mark.parametrize('initial,target', [('OFF', 5), (5, 'OFF'), (20, 18), (85, 'OFF'), ('OFF', 'OFF')])
+def test_aux_limits_and_noop(initial, target):
+    p = AuxPanel(initial)
+    assert menu.MenuControls(p).set(AUX, target) == target
+    assert p.commits == ([] if target == initial else [target])
+
+
+@pytest.mark.parametrize('steps', [{15: 0}, {15: -1}, {15: 3}, {15: 2, 17: 2}])
+def test_aux_stuck_reverse_large_or_oscillating_is_cancelled(steps):
+    p = AuxPanel(15, steps)
+    with pytest.raises(menu.MenuWriteError, match=r'phase=edit_value commit_attempted=False.*EL.SUP/T11'):
+        menu.MenuControls(p).set(AUX, 16)
+    assert len(p.moves) == len(steps)
+    assert p.value == 15 and not p.edit and not p.commits
+
+
+@pytest.mark.parametrize('frames', [
+    ['COMP/T12 {16}°C'], ['EL.SUP/{T11} 16°C'], ['EL.SUP/T11 16°C'],
+    ['EL.SUP/T11 {15}°C'] * 7 + ['EL.SUP/T11 {16}°C'],
+])
+def test_aux_unverified_frame_never_commits(frames):
+    p = AuxPanel(15)
+    original = p.queue
+
+    def queue(before):
+        original(before)
+        if p.edit and '{' in before:
+            p.frames = deque(frames)
+
+    p.queue = queue
+    with pytest.raises(menu.MenuWriteError, match='phase=edit_value'):
+        menu.MenuControls(p).set(AUX, 16)
+    assert not p.commits and len(p.moves) == 1
+
+
+def test_aux_intermediate_target_must_settle_before_commit():
+    p = AuxPanel(15, {15: 2})
+    original = p.queue
+
+    def queue(before):
+        original(before)
+        if p.edit and p.buffer == 17:
+            p.frames = deque(['EL.SUP/T11 {16}°C', p.screen()])
+
+    p.queue = queue
+    assert menu.MenuControls(p).set(AUX, 16) == 16
+    assert p.commits == [16] and p.moves[-1] == (17, 'DOWN', 16)
+
+
+def test_aux_lost_commit_ack_is_never_replayed():
+    p = AuxPanel(15, {15: 2})
+    p.uncertain = True
+    c = menu.MenuControls(p)
+    with pytest.raises(menu.MenuWriteError, match='phase=commit commit_attempted=True'):
+        c.set(AUX, 17)
+    assert p.commits == [17] and AUX not in c.values
+
+
+def test_t12_stale_56_waits_without_duplicate_step():
+    p = Panel()
+    p.value = 56
+    original = p.queue
+
+    def queue(before):
+        original(before)
+        if p.edit and '{56}' in before:
+            p.frames.extendleft([before] * 6)
+
+    p.queue = queue
+    assert menu.MenuControls(p).set('dhw_temperature', 57) == 57
+    assert p.commits == [57] and p.calls.count('UP') == 1

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026.12.24.0
+
+- Follow the blinking T11 auxiliary heater value across one- and two-degree changes. Require two matching display updates per step, correct a skipped target and stop on an unexpected direction, larger jump or cycle.
+- Move down toward the separate OFF choice. Keep the exact pre-commit check and independent readback, and never retry an uncertain press.
+- Allow more display updates during T11 and T12 edits and report the failing display before cancellation.
+
 ## 2026.11.15.0
 
 - Separate initialization from optional polling, and perform at most one due menu scan per cycle: SHOW DATA, one rotating settings group, or alarms. Retain basic state and T15 updates in every cycle.
